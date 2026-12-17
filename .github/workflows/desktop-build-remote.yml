@@ -10,11 +10,13 @@
 #    （点 "New repository secret"）添加两个：
 #      GITEE_USER     Gitee 用户名
 #      GITEE_TOKEN    Gitee 私人令牌（Gitee → 设置 → 私人令牌，只需 projects 读权限）
-# 3. Actions → "Desktop Build (from Gitee)" → Run workflow，可填分支 / tag / commit；
-#    release_tag 填 v1.0.0 这类 tag 时，跑完会把 dmg 挂到该 tag 的 Release，
-#    留空则只上传 Artifact；
+# 3. 两种触发方式：
+#    - 自动：每 30 分钟探一次 Gitee master，发现新提交就构建（只出 Artifact，不发 Release）；
+#    - 手动：Actions → Run workflow，可填分支 / tag / commit；release_tag 填 v1.0.0
+#      这类 tag 时，跑完会把 dmg 挂到该 tag 的 Release，留空则只上传 Artifact；
 # 4. 产物在 run 页面底部 Artifacts，或 Releases 里下载（未签名，客户机需右键「打开」或
 #    xattr -dr com.apple.quarantine /Applications/Lingxi.app）。
+#    注意：公开仓库若连续 60 天没有任何提交，GitHub 会自动停用 schedule，需要重新启用。
 #
 # 注意：本文件是源码仓库 .github/workflows/desktop-build-remote.yml 的副本，
 # 改了源码那份之后要同步一次到这个空壳仓库。
@@ -32,13 +34,62 @@ on:
         description: 发布到 Release 的 tag（如 v1.0.0；留空则只上传 Artifact）
         required: false
         default: ""
+  # 每 30 分钟探一次 Gitee master，有新提交就自动构建（产物进 Artifact，不发 Release）
+  schedule:
+    - cron: "*/30 * * * *"
 
 permissions:
   contents: read
 
 jobs:
+  # 定时触发时先探一次 Gitee 最新提交；同一 commit 已构建过就跳过，不浪费 macOS 机时
+  check:
+    name: Check Gitee head
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - name: Read Gitee master head
+        id: probe
+        env:
+          GITEE_USER: ${{ secrets.GITEE_USER }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          sha=$(git ls-remote "https://${GITEE_USER}:${GITEE_TOKEN}@gitee.com/callfans/sma_autoui.git" refs/heads/master | cut -f1)
+          [ -n "$sha" ] || { echo "::error::读不到 Gitee master"; exit 1; }
+          echo "Gitee master = $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # 缓存目录里存的是「已经构建过的 commit」，每个 sha 一条，命中即说明构建过
+      - name: Restore build state
+        id: state
+        uses: actions/cache@v4
+        with:
+          path: .build-state
+          key: gitee-head-${{ steps.probe.outputs.sha }}
+
+      - name: Compare
+        id: diff
+        env:
+          SHA: ${{ steps.probe.outputs.sha }}
+        run: |
+          if [ -f .build-state/sha ]; then
+            echo "已构建过 $SHA，跳过"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            mkdir -p .build-state
+            echo "$SHA" > .build-state/sha
+            echo "发现新提交 $SHA，开始构建"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build ${{ matrix.artifact }}
+    needs: check
+    # check 在手动触发时被跳过，用 always() 让手动触发照常构建
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.check.outputs.changed == 'true')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -60,7 +111,8 @@ jobs:
         env:
           GITEE_USER: ${{ secrets.GITEE_USER }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-          REF: ${{ inputs.ref }}
+          # 定时触发没有 inputs，默认构建 master
+          REF: ${{ inputs.ref || 'master' }}
         run: |
           set -uo pipefail
           git init -q src
