@@ -1,0 +1,40 @@
+name: probe-sched
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        required: true
+        default: master
+      release_tag:
+        required: false
+        default: ""
+  schedule:
+    - cron: "*/30 * * * *"
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - id: diff
+        run: echo "changed=false" >> "$GITHUB_OUTPUT"
+  build:
+    name: Build ${{ matrix.artifact }}
+    needs: check
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.check.outputs.changed == 'true')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: a
+          - artifact: b
+    steps:
+      - run: echo "inputs in build=[${{ inputs.release_tag }}]"
+  release:
+    name: Publish ${{ inputs.release_tag }}
+    needs: build
+    if: startsWith(inputs.release_tag, 'v')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "published ${{ inputs.release_tag }}"
