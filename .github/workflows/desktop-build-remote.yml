@@ -11,7 +11,8 @@
 #      GITEE_USER     Gitee 用户名
 #      GITEE_TOKEN    Gitee 私人令牌（Gitee → 设置 → 私人令牌，只需 projects 读权限）
 # 3. 两种触发方式：
-#    - 自动：每 30 分钟探一次 Gitee master，发现新提交就构建（只出 Artifact，不发 Release）；
+#    - 自动：每 30 分钟探一次 Gitee master，发现新提交就构建，成功后自动发 Release
+#      （tag 自动按完成时刻生成 v1.<yyyyMMdd>.<HHmm>）；
 #    - 手动：Actions → Run workflow，可填分支 / tag / commit；release_tag 填 v1.0.0
 #      这类 tag 时，跑完会把 dmg 挂到该 tag 的 Release，留空则只上传 Artifact；
 # 4. 产物在 run 页面底部 Artifacts，或 Releases 里下载（未签名，客户机需右键「打开」或
@@ -34,7 +35,7 @@ on:
         description: 发布到 Release 的 tag（如 v1.0.0；留空则只上传 Artifact）
         required: false
         default: ""
-  # 每 30 分钟探一次 Gitee master，有新提交就自动构建（产物进 Artifact，不发 Release）
+  # 每 30 分钟探一次 Gitee master，有新提交就自动构建并发布 Release
   schedule:
     - cron: "*/30 * * * *"
 
@@ -233,23 +234,35 @@ jobs:
 
   # 只在这一个 job 里创建 Release，避免两个构建 job 同时写
   release:
-    name: Publish ${{ inputs.release_tag }}
+    name: Publish ${{ inputs.release_tag || 'scheduled' }}
     needs: build
     # 手动触发时上游 check 被跳过，GitHub 会连带把 release 判成 skipped 且 inputs 取不到值，
-    # 必须显式 always() + 判断 build 结果
-    if: always() && needs.build.result == 'success' && startsWith(inputs.release_tag, 'v')
+    # 必须显式 always() + 判断 build 结果；
+    # 手动触发填了 release_tag 用该 tag，定时触发自动生成 tag 发布
+    if: always() && needs.build.result == 'success' && (startsWith(inputs.release_tag, 'v') || github.event_name == 'schedule')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      # 定时触发没有 inputs，按发布时刻生成 tag：v1.<UTC yyyyMMdd>.<HHmm（去前导零）>
+      - name: Resolve release tag
+        id: tag
+        run: |
+          tag="${{ inputs.release_tag }}"
+          if [ -z "$tag" ]; then
+            tag="v1.$(date -u +%Y%m%d).$((10#$(date -u +%H%M)))"
+          fi
+          echo "tag=$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
 
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag }}
-          name: ${{ inputs.release_tag }}
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: ${{ steps.tag.outputs.tag }}
           files: |
             dist/**/*.dmg
             dist/**/*.exe
