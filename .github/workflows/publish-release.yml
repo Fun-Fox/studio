@@ -1,0 +1,35 @@
+name: publish-release
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        required: true
+      tag:
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RUN_ID: ${{ inputs.run_id }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Download build artifacts from source run
+        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'lingxi-*' --dir dist
+      - name: Show files
+        run: find dist -type f -maxdepth 3 -printf '%p %s bytes\n'
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
+          target_commitish: main
+          files: |
+            dist/**/*.dmg
+            dist/**/*.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true
