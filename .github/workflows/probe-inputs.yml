@@ -1,0 +1,14 @@
+name: probe-inputs
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        required: false
+        default: ""
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "inputs=[${{ inputs.release_tag }}]"
+          echo "event=[${{ github.event.inputs.release_tag }}]"
