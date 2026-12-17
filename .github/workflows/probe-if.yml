@@ -1,0 +1,24 @@
+name: probe-if
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        required: true
+        default: master
+      release_tag:
+        required: false
+        default: ""
+jobs:
+  always:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "inputs=[${{ inputs.release_tag }}]"
+          echo "event=[${{ github.event.inputs.release_tag }}]"
+  gated:
+    name: Publish ${{ inputs.release_tag }}
+    needs: always
+    if: startsWith(inputs.release_tag, 'v')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "gated ran with ${{ inputs.release_tag }}"
