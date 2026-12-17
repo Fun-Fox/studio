@@ -109,6 +109,11 @@ jobs:
       run:
         # 所有 shell 步骤都在拉下来的源码目录里执行
         working-directory: src
+    env:
+      # 英文版 Windows runner 控制台是 cp1252，构建脚本里的中文日志会抛
+      # UnicodeEncodeError，统一让 Python 用 UTF-8 输出
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
 
     steps:
       - name: Clone sources from Gitee
