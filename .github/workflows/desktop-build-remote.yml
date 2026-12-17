@@ -56,10 +56,17 @@ jobs:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           REF: ${{ inputs.ref }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           git init -q src
           git -C src remote add origin "https://${GITEE_USER}:${GITEE_TOKEN}@gitee.com/callfans/sma_autoui.git"
-          git -C src fetch -q --depth 1 origin "$REF"
+          # Gitee 跨境访问偶发 Connection reset by peer，失败后指数退避重试
+          ok=0
+          for i in 1 2 3 4 5; do
+            echo "fetch 第 $i 次：$REF"
+            if git -C src fetch -q --depth 1 origin "$REF"; then ok=1; break; fi
+            sleep $((i * 15))
+          done
+          [ "$ok" = "1" ] || { echo "::error::无法从 Gitee 拉取 $REF（网络重置或令牌失效）"; exit 1; }
           git -C src checkout -q FETCH_HEAD
           git -C src log -1 --format='%H %s'
 
