@@ -1,0 +1,124 @@
+# 空壳 GitHub 仓库专用：本仓库不放源码，构建时用只读令牌从 Gitee 拉取。
+#
+# 为什么：macOS 的 dmg 只能在 macOS 上打，本机没有 Mac，借 GitHub 的 macOS runner。
+# 源码只落在 runner 的临时目录，构建结束随虚拟机销毁，不进入 GitHub 仓库。
+#
+# 用法
+# 1. 在 GitHub 新建一个 public 空仓库（public 才能不限 macOS 机时），
+#    只上传本文件到 .github/workflows/desktop-build-remote.yml；
+# 2. 仓库 Settings → Secrets and variables → Actions → Repository secrets
+#    （点 "New repository secret"）添加两个：
+#      GITEE_USER     Gitee 用户名
+#      GITEE_TOKEN    Gitee 私人令牌（Gitee → 设置 → 私人令牌，只需 projects 读权限）
+# 3. Actions → "Desktop Build (from Gitee)" → Run workflow，可填分支 / tag / commit；
+# 4. 跑完在本次 run 页面底部 Artifacts 下载 dmg（未签名，客户机需右键「打开」或
+#    xattr -dr com.apple.quarantine /Applications/Lingxi.app）。
+#
+# 注意：本文件是源码仓库 .github/workflows/desktop-build-remote.yml 的副本，
+# 改了源码那份之后要同步一次到这个空壳仓库。
+
+name: Desktop Build (from Gitee)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Gitee 的分支、tag 或 commit
+        required: true
+        default: master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            artifact: lingxi-macos-x64
+          - os: macos-15
+            artifact: lingxi-macos-arm64
+    defaults:
+      run:
+        # 所有 shell 步骤都在拉下来的源码目录里执行
+        working-directory: src
+
+    steps:
+      - name: Clone sources from Gitee
+        working-directory: .
+        env:
+          GITEE_USER: ${{ secrets.GITEE_USER }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          git init -q src
+          git -C src remote add origin "https://${GITEE_USER}:${GITEE_TOKEN}@gitee.com/callfans/sma_autoui.git"
+          git -C src fetch -q --depth 1 origin "$REF"
+          git -C src checkout -q FETCH_HEAD
+          git -C src log -1 --format='%H %s'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/studio/desktop/src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: pnpm --dir studio/frontend install --frozen-lockfile
+
+      - name: Prepare bundled runtime and tools
+        run: python tools/desktop/env.py runtime --force --with-appium
+
+      - name: Build frontend into studio/static
+        run: pnpm --dir studio/frontend run build
+
+      - name: Install Tauri CLI
+        run: npm install --prefix studio/desktop --no-fund --no-audit --loglevel=error
+
+      - name: Prepare version overlay
+        run: |
+          export VERSION="1.$(date +%Y%m%d).$(date +%H%M)"
+          python - <<'PY'
+          import json, os, time
+          version = os.environ["VERSION"]
+          with open("studio/backend/build_info.json", "w", encoding="utf-8") as fh:
+              json.dump({"version": version, "date": time.strftime("%Y-%m-%d %H:%M")}, fh)
+          with open("studio/desktop/tauri.package.conf.json", encoding="utf-8") as fh:
+              config = json.load(fh)
+          config["version"] = version
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "tauri-overlay.json"), "w", encoding="utf-8") as fh:
+              json.dump(config, fh)
+          PY
+          echo "TAURI_CONFIG=$RUNNER_TEMP/tauri-overlay.json" >> "$GITHUB_ENV"
+
+      - name: Pack bundled resources
+        run: python tools/desktop/build/step_bundle.py
+
+      - name: Build dmg
+        run: npm run build --prefix studio/desktop -- --bundles dmg --config "$TAURI_CONFIG"
+
+      - name: Upload dmg
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 14
+          path: src/studio/desktop/src-tauri/target/release/bundle/dmg/*.dmg
