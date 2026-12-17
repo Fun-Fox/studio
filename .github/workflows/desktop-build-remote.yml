@@ -235,7 +235,9 @@ jobs:
   release:
     name: Publish ${{ inputs.release_tag }}
     needs: build
-    if: startsWith(inputs.release_tag, 'v')
+    # 手动触发时上游 check 被跳过，GitHub 会连带把 release 判成 skipped 且 inputs 取不到值，
+    # 必须显式 always() + 判断 build 结果
+    if: always() && needs.build.result == 'success' && startsWith(inputs.release_tag, 'v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
