@@ -81,8 +81,12 @@ jobs:
         with:
           workspaces: src/studio/desktop/src-tauri -> target
 
-      - name: Install frontend dependencies
+      - name: Build frontend dependencies
         run: pnpm --dir studio/frontend install --frozen-lockfile
+
+      # 必须在准备 runtime 之前：env.py 会自动选用 dist/ 下本平台的编译版 wheel
+      - name: Build framework wheel (Nuitka)
+        run: python tools/desktop/build/step_framework.py --jobs 4
 
       - name: Prepare bundled runtime and tools
         run: python tools/desktop/env.py runtime --force --with-appium
