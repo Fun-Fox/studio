@@ -1,0 +1,43 @@
+name: probe-release-if
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - id: diff
+        run: echo "changed=false" >> "$GITHUB_OUTPUT"
+  build:
+    name: Build
+    needs: check
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.check.outputs.changed == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "build ok"
+  release:
+    name: Publish ${{ inputs.release_tag || 'scheduled' }}
+    needs: build
+    if: always() && needs.build.result == 'success' && (startsWith(inputs.release_tag, 'v') || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: tag
+        run: |
+          tag="${{ inputs.release_tag }}"
+          if [ -z "$tag" ]; then
+            tag="v1.$(date -u +%Y%m%d).$((10#$(date -u +%H%M)))"
+          fi
+          echo "tag=$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - run: echo "release job executed with tag=${{ steps.tag.outputs.tag }} event=${{ github.event_name }}"
