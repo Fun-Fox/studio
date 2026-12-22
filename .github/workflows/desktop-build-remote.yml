@@ -50,6 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
+      sha: ${{ steps.probe.outputs.sha }}
     steps:
       - name: Read Gitee master head
         id: probe
@@ -63,13 +64,14 @@ jobs:
           echo "Gitee master = $sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-      # 缓存目录里存的是「已经构建过的 commit」，每个 sha 一条，命中即说明构建过
-      - name: Restore build state
+      # 缓存里存的是「已经成功发布过的 commit」；只有 release 成功后由 mark job 写入，
+      # 构建/发布失败不写，下一个定时周期会自动重试同一个 commit
+      - name: Restore released state
         id: state
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .build-state
-          key: gitee-head-${{ steps.probe.outputs.sha }}
+          key: gitee-released-${{ steps.probe.outputs.sha }}
 
       - name: Compare
         id: diff
@@ -77,12 +79,10 @@ jobs:
           SHA: ${{ steps.probe.outputs.sha }}
         run: |
           if [ -f .build-state/sha ]; then
-            echo "已构建过 $SHA，跳过"
+            echo "已发布过 $SHA，跳过"
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
-            mkdir -p .build-state
-            echo "$SHA" > .build-state/sha
-            echo "发现新提交 $SHA，开始构建"
+            echo "发现待发布提交 $SHA，开始构建"
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -195,6 +195,10 @@ jobs:
           with open("studio/desktop/tauri.package.conf.json", encoding="utf-8") as fh:
               config = json.load(fh)
           config["version"] = version
+          if sys.platform == "darwin":
+              # 没有开发者证书时用 ad-hoc 签名，否则 Apple Silicon 上 .app 会被报「已损坏」
+              macos = config.setdefault("bundle", {}).setdefault("macOS", {})
+              macos["signingIdentity"] = os.environ.get("APPLE_SIGNING_IDENTITY") or "-"
           if sys.platform == "win32":
               # Windows 由安装器在安装阶段直接写运行时，不再分发 bundle.zip
               bundle = config.setdefault("bundle", {})
@@ -222,6 +226,16 @@ jobs:
         shell: bash
         run: npm run build --prefix studio/desktop -- --bundles ${{ matrix.bundles }} --config "$TAURI_CONFIG"
 
+      # 未公证的 dmg 下载后会被 Gatekeeper 拦成「已损坏」，往包里塞一个一键安装脚本
+      - name: Inject macOS install helper into dmg
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          chmod +x tools/desktop/mac/install-macos.command
+          bash tools/desktop/build/step_dmg_helper.sh \
+            tools/desktop/mac/install-macos.command \
+            $(find studio/desktop/src-tauri/target/release/bundle/dmg -name '*.dmg' -print)
+
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
@@ -238,9 +252,13 @@ jobs:
     needs: build
     # 手动触发时上游 check 被跳过，GitHub 会连带把 release 判成 skipped 且 inputs 取不到值，
     # 必须显式 always() + 判断 build 结果；
-    # 手动触发填了 release_tag 用该 tag，定时触发自动生成 tag 发布
-    if: always() && needs.build.result == 'success' && (startsWith(inputs.release_tag, 'v') || github.event_name == 'schedule')
+    # 手动触发填了 release_tag 用该 tag，定时触发自动生成 tag 发布；
+    # 单平台偶发 cancelled 会让 build 整体失败，此时只要已有产物就照常发布，
+    # 避免 arm64 被取消拖垮 Windows / macOS x64 两个已经构建完成的产物
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'failure') && (startsWith(inputs.release_tag, 'v') || github.event_name == 'schedule')
     runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.assets.outputs.published }}
     permissions:
       contents: write
     steps:
@@ -256,15 +274,65 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@v4
+        # 某个平台构建失败时可能没有产物，下载失败不阻断后续步骤
+        continue-on-error: true
         with:
           path: dist
 
+      - name: Check uploaded assets
+        id: assets
+        run: |
+          count=$(find dist -type f \( -name '*.dmg' -o -name '*.exe' \) 2>/dev/null | wc -l)
+          echo "找到 ${count} 个安装包"
+          if [ "$count" -gt 0 ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::没有可用安装包，跳过本次发布，等待下个周期重试"
+          fi
+
       - uses: softprops/action-gh-release@v2
+        if: steps.assets.outputs.published == 'true'
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: ${{ steps.tag.outputs.tag }}
           files: |
             dist/**/*.dmg
             dist/**/*.exe
-          fail_on_unmatched_files: true
+          fail_on_unmatched_files: false
+          body: |
+            ## macOS 安装说明（未公证的免费分发版）
+
+            dmg 内只有 ad-hoc 签名，从浏览器下载后系统会提示「已损坏，无法打开」——
+            这是 Gatekeeper 的隔离拦截，文件本身没有损坏。
+
+            1. 打开 dmg，双击「安装灵犀.command」；
+            2. 若提示「无法验证开发者」，右键该脚本 →「打开」，或到「系统设置 → 隐私与安全性」点「仍要打开」；
+            3. 脚本会自动把 Lingxi.app 复制到「应用程序」、清除隔离属性并启动。
+
+            手动安装（等效）：把 Lingxi.app 拖到「应用程序」，再执行
+            `xattr -cr /Applications/Lingxi.app`
+
+            Windows 用户直接运行 `Lingxi-Setup.exe`。
           generate_release_notes: true
+
+  # 只有发布成功才记录「该 commit 已发布」；构建失败或没有产物时不记录，
+  # 下一个定时周期会重试同一个 commit，避免一次失败后被永久跳过
+  mark:
+    name: Mark released
+    needs: [check, release]
+    if: always() && github.event_name == 'schedule' && needs.release.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Write released marker
+        run: |
+          mkdir -p .build-state
+          echo "${{ needs.check.outputs.sha }}" > .build-state/sha
+      - uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .build-state
+          key: gitee-released-${{ needs.check.outputs.sha }}
